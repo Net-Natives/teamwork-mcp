@@ -296,6 +296,7 @@ var additiveWriteTools = map[string]bool{
 	"twdesk-link_task_to_ticket":            true,
 	"twdesk-reply_ticket":                   true,
 	"twprojects-add_project_file":           true,
+	"twprojects-add_file_version":           true,
 	"twprojects-add_project_member":         true,
 	"twprojects-add_project_members":        true,
 	"twprojects-clone_project":              true,

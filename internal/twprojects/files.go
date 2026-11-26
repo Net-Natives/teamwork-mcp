@@ -1,6 +1,8 @@
 package twprojects
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +37,7 @@ const (
 	MethodFileCreate      toolsets.Method = "twprojects-create_file"
 	MethodUploadURLCreate toolsets.Method = "twprojects-create_upload_url"
 	MethodProjectFileAdd  toolsets.Method = "twprojects-add_project_file"
+	MethodFileVersionAdd  toolsets.Method = "twprojects-add_file_version"
 	MethodFileGet         toolsets.Method = "twprojects-get_file"
 	MethodFileList        toolsets.Method = "twprojects-list_files"
 	MethodFileDownload    toolsets.Method = "twprojects-download_file"
@@ -322,8 +326,14 @@ func UploadURLCreate(engine *twapi.Engine) toolsets.ToolWrapper {
 // projectFileAddResult is what the tool hands back. ID is the durable handle: a
 // reference is spent once, this can be attached as often as it is needed.
 type projectFileAddResult struct {
-	ID    int64  `json:"id"`
-	Usage string `json:"usage"`
+	ID int64 `json:"id"`
+	// Version is set when auto_new_version stored the upload as a new version
+	// of an existing file, which ID then names.
+	Version int64 `json:"version,omitempty"`
+	// OtherFilesNamed lists the other files in the project with the same name,
+	// when auto_new_version found more than one and versioned the newest.
+	OtherFilesNamed []int64 `json:"other_files_with_this_name,omitempty"`
+	Usage           string  `json:"usage"`
 }
 
 // ProjectFileAdd stores an uploaded file in a project's files area, which is
@@ -339,9 +349,10 @@ func ProjectFileAdd(engine *twapi.Engine) toolsets.ToolWrapper {
 				"used: pass it in attachment_file_ids on %s, %s, %s, %s or %s to attach the same file "+
 				"as many times as needed. Attaching a reference to a task, comment or message already files it "+
 				"here, so use this tool to store a file on its own, to describe or categorise it, or "+
-				"when it has to reach more than one place.",
+				"when it has to reach more than one place. To add a new version of a file that is "+
+				"already here, use %s.",
 				MethodUploadURLCreate, MethodTaskCreate, MethodTaskUpdate, MethodCommentCreate,
-				MethodMessageCreate, MethodMessageReplyCreate),
+				MethodMessageCreate, MethodMessageReplyCreate, MethodFileVersionAdd),
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Add Project File",
 				DestructiveHint: new(false),
@@ -385,8 +396,13 @@ func ProjectFileAdd(engine *twapi.Engine) toolsets.ToolWrapper {
 						AnyOf:       []*jsonschema.Schema{{Type: "boolean"}, {Type: "null"}},
 					},
 					"auto_new_version": {
-						Description: "Store it as a new version of an existing file with the same name in " +
-							"the project, rather than as a separate file.",
+						Description: fmt.Sprintf("Store it as a new version of the file in this project "+
+							"with exactly the same name, rather than as a separate file; when no file has "+
+							"that name, a new file is stored. Requires name, set to the file's name (the "+
+							"name it was uploaded with). When several files share the name, the newest is "+
+							"versioned and the others are listed. On that path category, privacy and tags "+
+							"are the existing file's own and are left unchanged. When you already know the "+
+							"file ID, use %s instead.", MethodFileVersionAdd),
 						AnyOf: []*jsonschema.Schema{{Type: "boolean"}, {Type: "null"}},
 					},
 					"notify_current_user": {
@@ -431,6 +447,15 @@ func ProjectFileAdd(engine *twapi.Engine) toolsets.ToolWrapper {
 				return helpers.NewToolResultTextError("reference must not be empty"), nil
 			}
 
+			if fileCreateRequest.AutoNewVersion != nil && *fileCreateRequest.AutoNewVersion {
+				// The endpoint stores a separate file whatever autoNewVersion says,
+				// so the match is made here and the version added through the
+				// route that does version a file.
+				if result, done, err := addProjectFileAsVersion(ctx, engine, fileCreateRequest); done {
+					return result, err
+				}
+			}
+
 			file, err := projects.FileCreate(ctx, engine, fileCreateRequest)
 			if err != nil {
 				return helpers.HandleAPIError(err, "failed to add the file to the project")
@@ -448,6 +473,245 @@ func ProjectFileAdd(engine *twapi.Engine) toolsets.ToolWrapper {
 
 // parseAttachmentRefs reads the attachment references shared by the tools that
 // can attach a file. It returns nil when the caller named none, so that the
+
+// addProjectFileAsVersion carries out auto_new_version on add_project_file: it
+// finds the file in the project with exactly the requested name and adds the
+// upload as a new version of it. done is false when no file has that name,
+// and the caller then stores a new file as usual; otherwise result and err are
+// the tool's answer.
+//
+// The name has to come from the caller, because a pending file reference does
+// not carry the name it was uploaded with and no route reports it. Asking for
+// it before anything is sent leaves the reference unspent, so a caller that
+// left it out can retry at no cost.
+func addProjectFileAsVersion(
+	ctx context.Context, engine *twapi.Engine, req projects.FileCreateRequest,
+) (result *mcp.CallToolResult, done bool, err error) {
+	var name string
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+	}
+	if name == "" {
+		return helpers.NewToolResultTextError("auto_new_version needs name, set to the name of the file "+
+			"to version (the name it was uploaded with); nothing was stored and the reference is still "+
+			"unused. Pass name, or use %s with the file's ID.", MethodFileVersionAdd), true, nil
+	}
+
+	matches, err := projectFilesNamed(ctx, engine, req.Path.ProjectID, name)
+	if err != nil {
+		result, err := helpers.HandleAPIError(err, "failed to look for a file with this name")
+		return result, true, err
+	}
+	if len(matches) == 0 {
+		return nil, false, nil
+	}
+
+	target, others := matches[0], make([]int64, 0, len(matches)-1)
+	for _, file := range matches[1:] {
+		others = append(others, file.ID)
+	}
+
+	version, err := twapi.Execute[fileVersionCreateRequest, *fileVersionCreateResponse](ctx, engine,
+		fileVersionCreateRequest{FileID: target.ID, PendingFileRef: req.PendingFileRef, Description: req.Description})
+	if err != nil {
+		result, err := helpers.HandleAPIError(err, "failed to add the file as a new version")
+		return result, true, err
+	}
+
+	result, err = helpers.NewToolResultJSON(projectFileAddResult{
+		ID:              target.ID,
+		Version:         int64(version.VersionNo),
+		OtherFilesNamed: others,
+		Usage: fmt.Sprintf("Stored as version %d of file %d. Add later versions with %s, passing this "+
+			"file ID.", version.VersionNo, target.ID, MethodFileVersionAdd),
+	})
+	return result, true, err
+}
+
+// projectFileSearchMaxPages bounds the name lookup. The search term already
+// narrows the list to names containing it, so even a project with many files
+// rarely needs more than one page.
+const projectFileSearchMaxPages = 10
+
+// projectFilesNamed lists the files in a project whose name is exactly name,
+// newest upload first. The search term matches names containing it, so the
+// exact comparison is made here.
+func projectFilesNamed(ctx context.Context, engine *twapi.Engine, projectID int64, name string) ([]projects.File, error) {
+	var matches []projects.File
+	for page := int64(1); page <= projectFileSearchMaxPages; page++ {
+		req := projects.NewFileListRequest()
+		req.Path.ProjectID = projectID
+		req.Filters.SearchTerm = name
+		req.Filters.Page = page
+		req.Filters.PageSize = 100
+		resp, err := projects.FileList(ctx, engine, req)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range resp.Files {
+			if file.OriginalName == name || file.DisplayName == name {
+				matches = append(matches, file)
+			}
+		}
+		if !resp.Meta.Page.HasMore {
+			break
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b projects.File) int {
+		if c := b.UploadedAt.Compare(a.UploadedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+	return matches, nil
+}
+
+// fileVersionCreateRequest adds an uploaded file as a new version of an
+// existing one, through POST /files/{id}.json with
+// {"fileversion":{"pendingFileRef":…,"description":…}}. The SDK models no
+// request for this route, so it is defined here.
+type fileVersionCreateRequest struct {
+	FileID         int64
+	PendingFileRef projects.PendingFileRef
+	Description    *string
+}
+
+// HTTPRequest creates the HTTP request for fileVersionCreateRequest.
+func (f fileVersionCreateRequest) HTTPRequest(ctx context.Context, server string) (*http.Request, error) {
+	switch {
+	case f.FileID <= 0:
+		return nil, fmt.Errorf("file version requires a file")
+	case f.PendingFileRef == "":
+		return nil, fmt.Errorf("file version requires a pending file reference")
+	}
+
+	payload := struct {
+		FileVersion struct {
+			PendingFileRef projects.PendingFileRef `json:"pendingFileRef"`
+			Description    *string                 `json:"description,omitempty"`
+		} `json:"fileversion"`
+	}{}
+	payload.FileVersion.PendingFileRef = f.PendingFileRef
+	payload.FileVersion.Description = f.Description
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode file version request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("%s/files/%d.json", server, f.FileID), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+// fileVersionCreateResponse is the route's 201 answer, which carries the
+// numbers as strings and the version number as a number.
+type fileVersionCreateResponse struct {
+	FileID        projects.LegacyNumber `json:"fileId"`
+	FileVersionID projects.LegacyNumber `json:"fileVersionId"`
+	VersionNo     projects.LegacyNumber `json:"versionNo"`
+}
+
+// HandleHTTPResponse decodes the response to fileVersionCreateRequest.
+func (f *fileVersionCreateResponse) HandleHTTPResponse(resp *http.Response) error {
+	if resp.StatusCode != http.StatusCreated {
+		return twapi.NewHTTPError(resp, "failed to add file version")
+	}
+	if err := json.NewDecoder(resp.Body).Decode(f); err != nil {
+		return fmt.Errorf("failed to decode file version response: %w", err)
+	}
+	return nil
+}
+
+// fileVersionAddResult is what twprojects-add_file_version hands back.
+type fileVersionAddResult struct {
+	ID            int64  `json:"id"`
+	Version       int64  `json:"version"`
+	FileVersionID int64  `json:"file_version_id"`
+	Usage         string `json:"usage"`
+}
+
+// FileVersionAdd stores an uploaded file as a new version of an existing file,
+// so its history stays on one file ID.
+func FileVersionAdd(engine *twapi.Engine) toolsets.ToolWrapper {
+	return toolsets.ToolWrapper{
+		Tool: &mcp.Tool{
+			Name: string(MethodFileVersionAdd),
+			Description: fmt.Sprintf("Add an uploaded file as a new version of an existing file, so it "+
+				"keeps one file ID and its version history instead of becoming a second file. Upload the "+
+				"new content first with %s, then pass the reference and the existing file's ID. Upload it "+
+				"under the file's current name: the file takes the name of its latest version. Earlier "+
+				"versions are kept. Use %s for a file that is not in the project yet.",
+				MethodUploadURLCreate, MethodProjectFileAdd),
+			Annotations: &mcp.ToolAnnotations{
+				Title: "Add File Version",
+				// A version is added on top of the ones already there, all of
+				// which are kept, so nothing existing is overwritten.
+				DestructiveHint: new(false),
+				OpenWorldHint:   new(false),
+			},
+			InputSchema: &jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"file_id": {
+						Type: "integer",
+						Description: fmt.Sprintf("The ID of the existing file, as %s or %s returned.",
+							MethodProjectFileAdd, MethodFileList),
+					},
+					"reference": {
+						Type:      "string",
+						MinLength: new(1),
+						Description: fmt.Sprintf("The reference of the uploaded content, as returned by %s "+
+							"or %s. It can only be used once.", MethodUploadURLCreate, MethodFileCreate),
+					},
+					"description": {
+						Description: "A description of this version, such as what changed.",
+						AnyOf:       []*jsonschema.Schema{{Type: "string"}, {Type: "null"}},
+					},
+				},
+				Required: []string{"file_id", "reference"},
+			},
+		},
+		Handler: func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var arguments map[string]any
+			if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
+				return helpers.NewToolResultTextError("failed to decode request: %s", err.Error()), nil
+			}
+
+			var versionRequest fileVersionCreateRequest
+			var reference string
+			if err := helpers.ParamGroup(arguments,
+				helpers.RequiredNumericParam(&versionRequest.FileID, "file_id"),
+				helpers.RequiredParam(&reference, "reference"),
+				helpers.OptionalPointerParam(&versionRequest.Description, "description"),
+			); err != nil {
+				return helpers.NewToolResultTextError("invalid parameters: %s", err.Error()), nil
+			}
+			versionRequest.PendingFileRef = projects.PendingFileRef(strings.TrimSpace(reference))
+			if versionRequest.PendingFileRef == "" {
+				return helpers.NewToolResultTextError("reference must not be empty"), nil
+			}
+
+			version, err := twapi.Execute[fileVersionCreateRequest, *fileVersionCreateResponse](ctx, engine,
+				versionRequest)
+			if err != nil {
+				return helpers.HandleAPIError(err, "failed to add the file version")
+			}
+
+			return helpers.NewToolResultJSON(fileVersionAddResult{
+				ID:            versionRequest.FileID,
+				Version:       int64(version.VersionNo),
+				FileVersionID: int64(version.FileVersionID),
+				Usage: fmt.Sprintf("Stored as version %d of file %d; the file ID is unchanged.",
+					version.VersionNo, versionRequest.FileID),
+			})
+		},
+	}
+}
+
 // request omits the field entirely rather than sending an empty set.
 func parseAttachmentRefs(arguments map[string]any) ([]projects.PendingFileRef, *mcp.CallToolResult) {
 	var refs []projects.PendingFileRef

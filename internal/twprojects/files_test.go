@@ -1323,3 +1323,215 @@ func TestDownloadURLGetNeverFetchesTheFile(t *testing.T) {
 		t.Errorf("expected download_file to follow the redirect to storage once, got %d requests", hits)
 	}
 }
+
+// fileVersionResponse is the version route's 201: string IDs, numeric version.
+const fileVersionResponse = `{"versionNo":3,"fileId":"12345","fileVersionId":"999"}`
+
+func TestFileVersionAdd(t *testing.T) {
+	mcpServer, recorded := mcpServerRecordingMock(t, []testutil.ProjectsMockRoute{{
+		Match:  "/files/12345.json",
+		Method: http.MethodPost,
+		Status: http.StatusCreated,
+		Body:   []byte(fileVersionResponse),
+	}}, http.StatusNotFound, nil)
+
+	var result map[string]any
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodFileVersionAdd.String(), map[string]any{
+		"file_id":     float64(12345),
+		"reference":   "  tf_1a2b.md  ",
+		"description": "Second pass",
+	},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, message mcp.Result) {
+			t.Helper()
+			result = decodeToolJSON(t, message)
+		}),
+	)
+
+	if len(*recorded) != 1 {
+		t.Fatalf("expected one request, got %d", len(*recorded))
+	}
+	request := (*recorded)[0]
+	if request.Method != http.MethodPost || request.URL.Path != "/files/12345.json" {
+		t.Errorf("expected POST /files/12345.json, got %s %s", request.Method, request.URL.Path)
+	}
+	var body struct {
+		FileVersion struct {
+			PendingFileRef string `json:"pendingFileRef"`
+			Description    string `json:"description"`
+		} `json:"fileversion"`
+	}
+	if err := json.Unmarshal(request.Body, &body); err != nil {
+		t.Fatalf("failed to decode the request body: %s", err)
+	}
+	if body.FileVersion.PendingFileRef != "tf_1a2b.md" {
+		t.Errorf("expected the trimmed reference under fileversion, got %q", body.FileVersion.PendingFileRef)
+	}
+	if body.FileVersion.Description != "Second pass" {
+		t.Errorf("expected the description under fileversion, got %q", body.FileVersion.Description)
+	}
+
+	for key, want := range map[string]any{
+		"id": float64(12345), "version": float64(3), "file_version_id": float64(999),
+	} {
+		if result[key] != want {
+			t.Errorf("expected %s=%v, got %v", key, want, result[key])
+		}
+	}
+}
+
+func TestFileVersionAddOmitsAnUnsetDescription(t *testing.T) {
+	mcpServer, recorded := mcpServerRecordingMock(t, nil, http.StatusCreated, []byte(fileVersionResponse))
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodFileVersionAdd.String(), map[string]any{
+		"file_id": float64(12345), "reference": "tf_1a2b.md",
+	})
+
+	if len(*recorded) != 1 {
+		t.Fatalf("expected one request, got %d", len(*recorded))
+	}
+	if strings.Contains(string((*recorded)[0].Body), "description") {
+		t.Errorf("expected no description key, got %s", (*recorded)[0].Body)
+	}
+}
+
+func TestFileVersionAddAPIFailureIsAToolResult(t *testing.T) {
+	mcpServer := mcpServerMock(t, http.StatusNotFound, []byte(`{"MESSAGE":"Not found","STATUS":"Error"}`))
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodFileVersionAdd.String(),
+		map[string]any{"file_id": float64(12345), "reference": "tf_1a2b.md"},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, result mcp.Result) {
+			if !result.(*mcp.CallToolResult).IsError {
+				t.Fatal("expected a 404 to surface as an error tool result")
+			}
+		}),
+	)
+}
+
+// projectFilesNamedBody is a files list in which two files carry the name
+// asked for and a third only contains it, as the search term matches.
+const projectFilesNamedBody = `{"files":[
+	{"id":101,"originalName":"report.md","displayName":"report.md","uploadedAt":"2026-01-05T10:00:00Z"},
+	{"id":102,"originalName":"report.md","displayName":"report.md","uploadedAt":"2026-02-05T10:00:00Z"},
+	{"id":103,"originalName":"report.md.bak","displayName":"report.md.bak","uploadedAt":"2026-03-05T10:00:00Z"}
+],"meta":{"page":{"hasMore":false}}}`
+
+func autoNewVersionMock(t *testing.T, listBody string) (*mcp.Server, *[]testutil.ProjectsRecordedRequest) {
+	t.Helper()
+	return mcpServerRecordingMock(t, []testutil.ProjectsMockRoute{{
+		Match:  "/projects/api/v3/projects/777/files",
+		Method: http.MethodGet,
+		Status: http.StatusOK,
+		Body:   []byte(listBody),
+	}, {
+		Match:  "/files/102.json",
+		Method: http.MethodPost,
+		Status: http.StatusCreated,
+		Body:   []byte(`{"versionNo":4,"fileId":"102","fileVersionId":"999"}`),
+	}, {
+		Match:  "/projects/777/files.json",
+		Method: http.MethodPost,
+		Status: http.StatusCreated,
+		Body:   []byte(`{"id":"4242"}`),
+	}}, http.StatusNotFound, nil)
+}
+
+// TestProjectFileAddAutoNewVersionVersionsTheNewestMatch covers the behaviour
+// the endpoint's own autoNewVersion does not give: the upload lands as a new
+// version of the existing file rather than as a second file with its name.
+func TestProjectFileAddAutoNewVersionVersionsTheNewestMatch(t *testing.T) {
+	mcpServer, recorded := autoNewVersionMock(t, projectFilesNamedBody)
+
+	var result map[string]any
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodProjectFileAdd.String(), map[string]any{
+		"project_id":       777,
+		"reference":        "tf_1a2b.md",
+		"name":             "report.md",
+		"description":      "Weekly run",
+		"auto_new_version": true,
+	},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, message mcp.Result) {
+			t.Helper()
+			result = decodeToolJSON(t, message)
+		}),
+	)
+
+	if len(*recorded) != 2 {
+		t.Fatalf("expected the lookup and the version, got %d requests", len(*recorded))
+	}
+	lookup, version := (*recorded)[0], (*recorded)[1]
+	if lookup.Method != http.MethodGet || lookup.URL.Query().Get("searchTerm") != "report.md" {
+		t.Errorf("expected a lookup by name, got %s %s", lookup.Method, lookup.URL.String())
+	}
+	// The newer of the two exact matches; the near-match is newer still and
+	// must not be chosen.
+	if version.Method != http.MethodPost || version.URL.Path != "/files/102.json" {
+		t.Errorf("expected a version on file 102, got %s %s", version.Method, version.URL.Path)
+	}
+	if !strings.Contains(string(version.Body), `"pendingFileRef":"tf_1a2b.md"`) ||
+		!strings.Contains(string(version.Body), `"description":"Weekly run"`) {
+		t.Errorf("expected the reference and description under fileversion, got %s", version.Body)
+	}
+
+	if result["id"] != float64(102) || result["version"] != float64(4) {
+		t.Errorf("expected version 4 of file 102, got id %v version %v", result["id"], result["version"])
+	}
+	others, _ := result["other_files_with_this_name"].([]any)
+	if len(others) != 1 || others[0] != float64(101) {
+		t.Errorf("expected the older same-name file listed, got %v", result["other_files_with_this_name"])
+	}
+}
+
+func TestProjectFileAddAutoNewVersionStoresANewFileWhenNoneMatches(t *testing.T) {
+	mcpServer, recorded := autoNewVersionMock(t, projectFilesNamedBody)
+
+	var result map[string]any
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodProjectFileAdd.String(), map[string]any{
+		"project_id":       777,
+		"reference":        "tf_1a2b.md",
+		"name":             "report",
+		"auto_new_version": true,
+	},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, message mcp.Result) {
+			t.Helper()
+			result = decodeToolJSON(t, message)
+		}),
+	)
+
+	if len(*recorded) != 2 {
+		t.Fatalf("expected the lookup and the create, got %d requests", len(*recorded))
+	}
+	if create := (*recorded)[1]; create.Method != http.MethodPost || create.URL.Path != "/projects/777/files.json" {
+		t.Errorf("expected the file to be created, got %s %s", create.Method, create.URL.Path)
+	}
+	if result["id"] != float64(4242) || result["version"] != nil {
+		t.Errorf("expected a new file and no version, got %v", result)
+	}
+}
+
+// TestProjectFileAddAutoNewVersionNeedsAName refuses before anything is sent,
+// so the reference is still usable for the retry.
+func TestProjectFileAddAutoNewVersionNeedsAName(t *testing.T) {
+	mcpServer, recorded := autoNewVersionMock(t, projectFilesNamedBody)
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodProjectFileAdd.String(), map[string]any{
+		"project_id":       777,
+		"reference":        "tf_1a2b.md",
+		"auto_new_version": true,
+	},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, result mcp.Result) {
+			assertErrorResultContains(t, result, twprojects.MethodFileVersionAdd.String())
+		}),
+	)
+	if len(*recorded) != 0 {
+		t.Errorf("expected nothing sent, got %d requests", len(*recorded))
+	}
+}
+
+// TestProjectFileAddWithoutAutoNewVersionDoesNotLookUp keeps the plain path to
+// the one request it always made.
+func TestProjectFileAddWithoutAutoNewVersionDoesNotLookUp(t *testing.T) {
+	mcpServer, recorded := autoNewVersionMock(t, projectFilesNamedBody)
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodProjectFileAdd.String(), map[string]any{
+		"project_id": 777, "reference": "tf_1a2b.md", "name": "report.md",
+	})
+	if len(*recorded) != 1 || (*recorded)[0].Method != http.MethodPost {
+		t.Errorf("expected the create alone, got %d requests", len(*recorded))
+	}
+}
