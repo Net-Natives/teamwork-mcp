@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -20,7 +21,9 @@ import (
 	"github.com/teamwork/twapi-go-sdk/projects"
 
 	"github.com/teamwork/mcp/pkg/helpers"
+	"github.com/teamwork/mcp/pkg/presigned"
 	"github.com/teamwork/mcp/pkg/toolsets"
+	"github.com/teamwork/mcp/pkg/twctx"
 )
 
 // List of methods available in the Teamwork.com MCP service.
@@ -34,6 +37,7 @@ const (
 	MethodFileGet         toolsets.Method = "twprojects-get_file"
 	MethodFileList        toolsets.Method = "twprojects-list_files"
 	MethodFileDownload    toolsets.Method = "twprojects-download_file"
+	MethodDownloadURLGet  toolsets.Method = "twprojects-get_download_url"
 )
 
 // maxAttachmentBytes caps the decoded size of an inline attachment.
@@ -951,7 +955,9 @@ func FileDownload(engine *twapi.Engine) toolsets.ToolWrapper {
 				"text, images as an image, and anything else as a base64 resource with its media type. Files "+
 				"over %d MB are refused; point the user at the file's downloadURL from %s instead. The file ID "+
 				"is in a task's or message reply's attachments and a comment's files (each {id, type: "+
-				"\"files\"}), or comes from %s.", maxDownloadBytes>>20, MethodFileGet, MethodFileList),
+				"\"files\"}), or comes from %s. To save a file to disk rather than read it here, use %s, "+
+				"which hands back a link to fetch the bytes from directly.",
+				maxDownloadBytes>>20, MethodFileGet, MethodFileList, MethodDownloadURLGet),
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Download File",
 				ReadOnlyHint:    true,
@@ -1051,6 +1057,159 @@ func FileDownload(engine *twapi.Engine) toolsets.ToolWrapper {
 			}, nil
 		},
 	}
+}
+
+// downloadURLGetResult is what twprojects-get_download_url hands back:
+// everything the caller needs to fetch the file itself, with nothing further
+// required of this server.
+type downloadURLGetResult struct {
+	ID          int64  `json:"id"`
+	Version     int64  `json:"version,omitempty"`
+	Name        string `json:"name,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	Method      string `json:"method"`
+	DownloadURL string `json:"download_url"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	Usage       string `json:"usage"`
+}
+
+// DownloadURLGet hands back a short-lived storage URL for a file, so its
+// contents can be fetched without passing through this server or the model.
+//
+// It sends the request twprojects-download_file does, but stops at the
+// redirect: the download route answers with a 302 to a signed storage URL, and
+// that URL is the result. A signed URL opens one object for a few minutes and
+// carries no Teamwork credential.
+func DownloadURLGet(engine *twapi.Engine) toolsets.ToolWrapper {
+	return toolsets.ToolWrapper{
+		Tool: &mcp.Tool{
+			Name: string(MethodDownloadURLGet),
+			Description: fmt.Sprintf("Get a short-lived URL to fetch an existing file's bytes from, so the file "+
+				"can be saved to disk without being read into the conversation. Use this whenever the file has "+
+				"to arrive byte-for-byte identical — a script to run, a document to check by hash or edit and "+
+				"upload again — because the bytes go straight from storage to you. Fetch it with a plain GET "+
+				"and no authorization header before expires_at; the link opens this one file only. Use %s "+
+				"instead to read the content here, and %s to send a file back.",
+				MethodFileDownload, MethodUploadURLCreate),
+			Annotations: &mcp.ToolAnnotations{
+				Title:        "Get Download URL",
+				ReadOnlyHint: true,
+				// The URL addresses Teamwork.com's own storage for a file in the
+				// caller's own account, as the download itself does.
+				DestructiveHint: new(false),
+				OpenWorldHint:   new(false),
+			},
+			InputSchema: &jsonschema.Schema{
+				Type: "object",
+				Properties: map[string]*jsonschema.Schema{
+					"id": {
+						Type:        "integer",
+						Description: "The ID of the file to fetch.",
+					},
+					"version": {
+						Description: "The version number to fetch. Omit for the latest version.",
+						AnyOf: []*jsonschema.Schema{
+							{Type: "integer", Minimum: new(1.0)},
+							{Type: "null"},
+						},
+					},
+				},
+				Required: []string{"id"},
+			},
+		},
+		Handler: func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var fileDownloadRequest projects.FileDownloadRequest
+
+			var arguments map[string]any
+			if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
+				return helpers.NewToolResultTextError("failed to decode request: %s", err.Error()), nil
+			}
+			err := helpers.ParamGroup(arguments,
+				helpers.RequiredNumericParam(&fileDownloadRequest.Path.ID, "id"),
+				helpers.OptionalNumericParam(&fileDownloadRequest.Version, "version"),
+			)
+			if err != nil {
+				return helpers.NewToolResultTextError("invalid parameters: %s", err.Error()), nil
+			}
+
+			// The same request download_file sends, so the route, query and
+			// credentials cannot drift between the two, with the redirect left
+			// unfollowed: following it would fetch the file through this server.
+			resp, err := twapi.ExecuteRaw(twctx.WithoutRedirects(ctx), engine, fileDownloadRequest)
+			if err != nil {
+				return helpers.HandleAPIError(err, "failed to create download URL")
+			}
+			// The body is never read: on a redirect it is empty, and on anything
+			// else it is not the file.
+			defer func() {
+				_ = resp.Body.Close()
+			}()
+
+			switch {
+			case resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest:
+			case resp.StatusCode == http.StatusOK:
+				// The route answers a file or version that does not exist with
+				// an empty 200 rather than a 404.
+				return helpers.NewToolResultTextError("Teamwork.com returned no storage link for file %d: the file "+
+					"or the requested version may not exist. Check it with %s, or use %s to read the content "+
+					"here instead.", fileDownloadRequest.Path.ID, MethodFileGet, MethodFileDownload), nil
+			default:
+				return helpers.HandleAPIError(twapi.NewHTTPError(resp, "failed to create download URL"),
+					"failed to create download URL")
+			}
+
+			location, err := resp.Location()
+			// Anything other than a signed storage URL, such as a sign-in page,
+			// is not something a caller can fetch without credentials. Its
+			// address is left out of the error, which goes into the conversation.
+			if err != nil || location.Scheme != "https" || !presigned.IsURL(location) {
+				return helpers.NewToolResultTextError("Teamwork.com redirected file %d somewhere other than file "+
+					"storage, so it cannot be offered as a link; use %s to read the content here instead.",
+					fileDownloadRequest.Path.ID, MethodFileDownload), nil
+			}
+
+			result := downloadURLGetResult{
+				ID:          fileDownloadRequest.Path.ID,
+				Version:     fileDownloadRequest.Version,
+				Name:        signedFileName(location),
+				Method:      http.MethodGet,
+				DownloadURL: location.String(),
+				Usage: "Fetch download_url with a plain GET and no authorization header before expires_at, " +
+					"for example curl -fsSL -o <file> '<download_url>'. Ask for a new link once it has expired.",
+			}
+			result.ContentType = signedContentType(location, result.Name)
+			if expiresAt := presigned.ExpiresAt(location); !expiresAt.IsZero() {
+				result.ExpiresAt = expiresAt.Format(time.RFC3339)
+			}
+			return helpers.NewToolResultJSON(result)
+		},
+	}
+}
+
+// signedFileName reads the file name storage will suggest, which the download
+// route signs into the URL as the response's Content-Disposition. It is empty
+// when the URL carries none.
+func signedFileName(u *url.URL) string {
+	_, params, err := mime.ParseMediaType(u.Query().Get("response-content-disposition"))
+	if err != nil {
+		return ""
+	}
+	return params["filename"]
+}
+
+// signedContentType is the media type storage will answer with when the URL
+// overrides it, and otherwise the one the file name's extension implies. It is
+// empty when neither says, rather than a guess.
+func signedContentType(u *url.URL, name string) string {
+	contentType := u.Query().Get("response-content-type")
+	if contentType == "" && name != "" {
+		contentType = mime.TypeByExtension(path.Ext(name))
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return ""
+	}
+	return mediaType
 }
 
 // downloadMIMEType settles the media type of a download. The storage service

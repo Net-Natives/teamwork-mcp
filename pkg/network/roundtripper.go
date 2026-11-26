@@ -144,7 +144,7 @@ func (lrt *LoggingRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 		slog.Any("request_headers", headers),
 		slog.String("request_body", loggedRequestBody),
 		slog.Int("response_status", resp.StatusCode),
-		slog.Any("response_headers", resp.Header),
+		slog.Any("response_headers", loggableResponseHeaders(resp.Header)),
 		slog.String("response_body", loggedResponseBody),
 		slog.String("duration", time.Since(start).String()),
 		slog.Int64("installation.id", info.InstallationID()),
@@ -163,4 +163,27 @@ func (lrt *LoggingRoundTripper) RoundTrip(r *http.Request) (*http.Response, erro
 	)
 
 	return resp, nil
+}
+
+// loggableResponseHeaders returns a copy of h that is safe to log. A redirect to
+// storage carries the signed URL in Location, which is a credential for as long
+// as it lives, and the web application sets session cookies on the same
+// response, so both are scrubbed; every other header is kept for debugging.
+func loggableResponseHeaders(h http.Header) http.Header {
+	if h.Get("Location") == "" && h.Get("Set-Cookie") == "" {
+		return h
+	}
+	headers := h.Clone()
+	for i, location := range headers.Values("Location") {
+		headers["Location"][i] = string(presigned.RedactSignatures([]byte(location)))
+	}
+	if cookies := headers.Values("Set-Cookie"); len(cookies) > 0 {
+		redacted := make([]string, len(cookies))
+		for i, cookie := range cookies {
+			name, _, _ := strings.Cut(cookie, "=")
+			redacted[i] = name + "=REDACTED"
+		}
+		headers["Set-Cookie"] = redacted
+	}
+	return headers
 }

@@ -313,6 +313,7 @@ func DefaultToolsetGroup(readOnly, allowDelete bool, engine *twapi.Engine) *tool
 			CommentGet(engine),
 			CommentList(engine),
 			FileDownload(engine),
+			DownloadURLGet(engine),
 			FileGet(engine),
 			FileList(engine),
 			MilestoneGet(engine),

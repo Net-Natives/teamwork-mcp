@@ -68,8 +68,9 @@ func RequestInfo(next http.Handler) http.Handler {
 }
 
 // Log records one line per request: the trace id, the request and response, and
-// the installation and user the token resolved to. Request bodies go through
-// logsafe, which strips anything token-shaped.
+// the installation and user the token resolved to. Request and response bodies
+// go through logsafe, which strips anything token-shaped: a tool result can
+// carry a pre-signed storage URL, which is a credential while it lives.
 //
 // skipPaths keeps the noisy endpoints out: health checks fire constantly, and an
 // SSE stream lives as long as the request, so its body is logged by SSELog
@@ -113,7 +114,7 @@ func Log(logger *slog.Logger, skipPaths map[string]struct{}, next http.Handler) 
 			slog.String("request_body", logsafe.String(string(reqBody))),
 			slog.Int("response_status", rw.StatusCode()),
 			slog.Any("response_headers", rw.Header()),
-			slog.String("response_body", string(rw.Body())),
+			slog.String("response_body", logsafe.String(string(rw.Body()))),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int64("installation.id", info.InstallationID()),
 			slog.String("installation.url", info.InstallationURL()),
@@ -184,7 +185,7 @@ func SSELog(logger *slog.Logger, next http.Handler) http.Handler {
 			slog.String("request_body", logsafe.String(string(reqBody))),
 			slog.Int("response_status", rw.StatusCode()),
 			slog.Any("response_headers", rw.Header()),
-			slog.String("response_body", string(rw.Body())),
+			slog.String("response_body", logsafe.String(string(rw.Body()))),
 			slog.Duration("duration", time.Since(start)),
 			slog.Int64("installation.id", info.InstallationID()),
 			slog.String("installation.url", info.InstallationURL()),

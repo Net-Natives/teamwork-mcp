@@ -3,17 +3,22 @@ package twprojects_test
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/teamwork/mcp/internal/testutil"
 	"github.com/teamwork/mcp/internal/twprojects"
+	"github.com/teamwork/mcp/pkg/network"
 	pkgtestutil "github.com/teamwork/mcp/pkg/testutil"
+	"github.com/teamwork/mcp/pkg/twctx"
 	twapi "github.com/teamwork/twapi-go-sdk"
 )
 
@@ -1111,4 +1116,210 @@ func TestFileDownloadAPIFailureIsAToolResult(t *testing.T) {
 			}
 		}),
 	)
+}
+
+// signedDownloadURL is what the download route redirects to: a SigV4 URL for one
+// object, with the file name signed in as the response's Content-Disposition.
+const signedDownloadURL = "https://storage.example.com/files/report.pdf?" +
+	"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20260826%2Fus-east-1%2Fs3%2Faws4_request&" +
+	"X-Amz-Date=20260826T120000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&" +
+	"response-content-disposition=attachment%3B%20filename%2A%3DUTF-8%27%27report.pdf&" +
+	"X-Amz-Signature=deadbeef"
+
+// downloadURLGetMock answers the download route with the given status and
+// Location, and records every request it is sent together with whether that
+// request asked not to follow redirects.
+func downloadURLGetMock(
+	t *testing.T, status int, location string,
+) (*mcp.Server, *[]*http.Request, *[]bool) {
+	t.Helper()
+
+	var requests []*http.Request
+	var followed []bool
+	engine := twapi.NewEngine(testutil.ProjectsSessionMock{},
+		twapi.WithMiddleware(func(twapi.HTTPClient) twapi.HTTPClient {
+			return twapi.HTTPClientFunc(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req)
+				followed = append(followed, twctx.FollowsRedirects(req.Context()))
+				resp := pkgtestutil.NewMockHTTPResponse(status, nil)
+				if location != "" {
+					resp.Header.Set("Location", location)
+				}
+				return resp, nil
+			})
+		}),
+	)
+	return pkgtestutil.MCPServer(t, twprojects.DefaultToolsetGroup(false, true, engine)), &requests, &followed
+}
+
+func TestDownloadURLGet(t *testing.T) {
+	mcpServer, requests, followed := downloadURLGetMock(t, http.StatusFound, signedDownloadURL)
+
+	var result map[string]any
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+		map[string]any{"id": float64(12345), "version": float64(3)},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, message mcp.Result) {
+			t.Helper()
+			result = decodeToolJSON(t, message)
+		}),
+	)
+
+	if len(*requests) != 1 {
+		t.Fatalf("expected one request to the download route, got %d", len(*requests))
+	}
+	query := (*requests)[0].URL.Query()
+	for key, want := range map[string]string{"action": "viewFile", "fileId": "12345", "v": "3"} {
+		if got := query.Get(key); got != want {
+			t.Errorf("expected %s=%q on the query string, got %q", key, want, got)
+		}
+	}
+	// What keeps the client from fetching the file itself.
+	if (*followed)[0] {
+		t.Error("expected the request to be marked not to follow redirects")
+	}
+
+	if got := result["download_url"]; got != signedDownloadURL {
+		t.Errorf("expected the signed URL unchanged, got %v", got)
+	}
+	want := map[string]any{
+		"id":           float64(12345),
+		"version":      float64(3),
+		"name":         "report.pdf",
+		"content_type": "application/pdf",
+		"method":       http.MethodGet,
+		"expires_at":   "2026-08-26T12:15:00Z",
+	}
+	for key, value := range want {
+		if result[key] != value {
+			t.Errorf("expected %s=%v, got %v", key, value, result[key])
+		}
+	}
+	if usage, _ := result["usage"].(string); !strings.Contains(usage, "no authorization header") {
+		t.Errorf("expected the usage to rule out an authorization header, got %q", usage)
+	}
+}
+
+func TestDownloadURLGetOmitsTheVersionWhenNotAsked(t *testing.T) {
+	mcpServer, requests, _ := downloadURLGetMock(t, http.StatusFound, signedDownloadURL)
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+		map[string]any{"id": float64(12345)})
+
+	if len(*requests) != 1 {
+		t.Fatalf("expected one request, got %d", len(*requests))
+	}
+	if query := (*requests)[0].URL.Query(); query.Has("v") {
+		t.Errorf("expected no version on the query string, got v=%q", query.Get("v"))
+	}
+}
+
+// TestDownloadURLGetWithoutARedirectPointsAtDownloadFile covers the route's
+// answer for a file or version that does not exist: an empty 200, not a 404.
+func TestDownloadURLGetWithoutARedirectPointsAtDownloadFile(t *testing.T) {
+	mcpServer, _, _ := downloadURLGetMock(t, http.StatusOK, "")
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+		map[string]any{"id": float64(12345)},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, result mcp.Result) {
+			assertErrorResultContains(t, result, twprojects.MethodFileDownload.String())
+		}),
+	)
+}
+
+// TestDownloadURLGetRefusesARedirectAwayFromStorage keeps anything but a
+// signed storage URL, such as a sign-in page, out of the result, and keeps its
+// address out of the error too.
+func TestDownloadURLGetRefusesARedirectAwayFromStorage(t *testing.T) {
+	for name, location := range map[string]string{
+		"sign-in page": "https://test.teamwork.com/launchpad/login?continue=%2F",
+		"plain http":   strings.Replace(signedDownloadURL, "https://", "http://", 1),
+		"no location":  "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mcpServer, _, _ := downloadURLGetMock(t, http.StatusFound, location)
+			testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+				map[string]any{"id": float64(12345)},
+				testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, result mcp.Result) {
+					assertErrorResultContains(t, result, "somewhere other than file storage")
+					text := result.(*mcp.CallToolResult).Content[0].(*mcp.TextContent).Text
+					if location != "" && strings.Contains(text, location) {
+						t.Errorf("expected the redirect target left out of the error, got %q", text)
+					}
+				}),
+			)
+		})
+	}
+}
+
+func TestDownloadURLGetAPIFailureIsAToolResult(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			mcpServer, _, _ := downloadURLGetMock(t, status, "")
+			testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+				map[string]any{"id": float64(12345)},
+				testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, result mcp.Result) {
+					if !result.(*mcp.CallToolResult).IsError {
+						t.Fatalf("expected a %d to surface as an error tool result", status)
+					}
+				}),
+			)
+		})
+	}
+}
+
+// storageSession points the engine at a local API server, standing in for the
+// customer site.
+type storageSession struct{ server string }
+
+func (s storageSession) Authenticate(_ context.Context, req *http.Request) error {
+	req.Header.Set("Authorization", "Bearer test-token")
+	return nil
+}
+
+func (s storageSession) Server() string { return s.server }
+
+// TestDownloadURLGetNeverFetchesTheFile drives a real HTTP client, with the
+// redirect policy the server installs, against a site that redirects to a
+// storage server. The storage server must not be reached: the bytes are the
+// caller's to fetch, not this server's.
+func TestDownloadURLGetNeverFetchesTheFile(t *testing.T) {
+	var storageHits atomic.Int32
+	storage := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		storageHits.Add(1)
+		_, _ = w.Write([]byte("%PDF-1.7\n"))
+	}))
+	defer storage.Close()
+
+	signed := storage.URL + "/files/report.pdf?" + strings.SplitN(signedDownloadURL, "?", 2)[1]
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, signed, http.StatusFound)
+	}))
+	defer site.Close()
+
+	client := storage.Client()
+	client.CheckRedirect = network.CheckRedirect
+	engine := twapi.NewEngine(storageSession{server: site.URL}, twapi.WithHTTPClient(client))
+	mcpServer := pkgtestutil.MCPServer(t, twprojects.DefaultToolsetGroup(false, true, engine))
+
+	var result map[string]any
+	testutil.ExecuteToolRequest(t, mcpServer, twprojects.MethodDownloadURLGet.String(),
+		map[string]any{"id": float64(12345)},
+		testutil.ExecuteToolRequestWithCheckMessage(func(t *testing.T, message mcp.Result) {
+			t.Helper()
+			result = decodeToolJSON(t, message)
+		}),
+	)
+
+	if got := result["download_url"]; got != signed {
+		t.Errorf("expected the storage URL the site redirected to, got %v", got)
+	}
+	if hits := storageHits.Load(); hits != 0 {
+		t.Errorf("expected storage never to be called, got %d requests", hits)
+	}
+
+	// The same client still follows redirects for every other tool.
+	fileDownload := pkgtestutil.MCPServer(t, twprojects.DefaultToolsetGroup(false, true, engine))
+	testutil.ExecuteToolRequest(t, fileDownload, twprojects.MethodFileDownload.String(),
+		map[string]any{"id": float64(12345)})
+	if hits := storageHits.Load(); hits != 1 {
+		t.Errorf("expected download_file to follow the redirect to storage once, got %d requests", hits)
+	}
 }

@@ -14,6 +14,7 @@ Comments, notebooks, milestones, tags, and activity feeds in Teamwork.com.
 |---|---|---|---|---|
 | Activity | — | — | ✓ | — |
 | Comment | ✓ | ✓ | ✓ | ✓ |
+| Download Url | — | ✓ | — | — |
 | File | — | ✓ | ✓ | — |
 | Milestone | ✓ | ✓ | ✓ | ✓ |
 | Notebook | ✓ | ✓ | ✓ | ✓ |

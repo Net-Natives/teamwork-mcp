@@ -249,3 +249,38 @@ func TestHostSplitTransportRoutesByHost(t *testing.T) {
 		})
 	}
 }
+
+// TestRoundTripRedactsTheRedirectHeaders covers the download route's 302: the
+// Location is the signed storage URL and the response sets session cookies,
+// and neither belongs in the log.
+func TestRoundTripRedactsTheRedirectHeaders(t *testing.T) {
+	request, err := http.NewRequest(http.MethodGet, "https://example.com/?action=viewFile&fileId=12345", nil)
+	if err != nil {
+		t.Fatalf("failed to build the request: %v", err)
+	}
+	response := newResponse("text/html", "")
+	response.StatusCode = http.StatusFound
+	response.Header.Set("Location", presignedUploadURL)
+	response.Header.Add("Set-Cookie", "JSESSIONID=sessionsecret; Path=/; HttpOnly")
+	response.Header.Add("Set-Cookie", "PROJLB=balancersecret")
+
+	roundTripper, logged := logging(&stubTransport{response: response})
+	resp, err := roundTripper.RoundTrip(request)
+	if err != nil {
+		t.Fatalf("round trip failed: %v", err)
+	}
+
+	output := logged.String()
+	for _, secret := range []string{"deadbeefcafe", "AKIAEXAMPLE", "sessionsecret", "balancersecret"} {
+		if strings.Contains(output, secret) {
+			t.Errorf("expected %q to be redacted, got %q", secret, output)
+		}
+	}
+	if !strings.Contains(output, "storage.example.com") || !strings.Contains(output, "JSESSIONID") {
+		t.Errorf("expected the storage host and the cookie name to survive, got %q", output)
+	}
+	// The caller still needs the real header.
+	if resp.Header.Get("Location") != presignedUploadURL {
+		t.Errorf("expected the response's own Location untouched, got %q", resp.Header.Get("Location"))
+	}
+}

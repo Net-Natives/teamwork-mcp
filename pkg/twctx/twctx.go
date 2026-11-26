@@ -13,6 +13,7 @@ type (
 	bearerTokenKey struct{}
 	crossRegionKey struct{}
 	customerURLKey struct{}
+	noRedirectsKey struct{}
 	restrictedKey  struct{}
 	scopesKey      struct{}
 )
@@ -77,4 +78,19 @@ func WithRestrictedData(ctx context.Context, restricted bool) context.Context {
 func IsRestrictedData(ctx context.Context) bool {
 	restricted, ok := ctx.Value(restrictedKey{}).(bool)
 	return ok && restricted
+}
+
+// WithoutRedirects returns a new context under which the Teamwork HTTP client
+// answers a redirect with the redirect itself instead of following it. A tool
+// sets it when the address a route redirects to is the result, such as the
+// signed storage URL behind a file download, rather than a step towards one.
+func WithoutRedirects(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRedirectsKey{}, true)
+}
+
+// FollowsRedirects reports whether a request made under ctx should follow
+// redirects, which it does unless WithoutRedirects marked the context.
+func FollowsRedirects(ctx context.Context) bool {
+	noRedirects, _ := ctx.Value(noRedirectsKey{}).(bool)
+	return !noRedirects
 }

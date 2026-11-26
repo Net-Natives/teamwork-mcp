@@ -76,7 +76,11 @@ func Load(logOutput io.Writer, opts ...Option) (Resources, func()) {
 			slog.String("value", entry),
 		)
 	}
-	resources.teamworkHTTPClient = new(http.Client)
+	resources.teamworkHTTPClient = &http.Client{
+		// Follows redirects as the default policy does, except for a request
+		// marked with twctx.WithoutRedirects.
+		CheckRedirect: network.CheckRedirect,
+	}
 
 	var haProxyURL *url.URL
 	if resources.Info.HAProxyURL != "" {
